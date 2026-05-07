@@ -8,6 +8,38 @@
  * GNU Affero General Public License v3 (AGPLv3).
  */
 
+/* RISC-V Zbb cpop helper
+ * -----------------------------------------------------------------------
+ * When compiled for RISC-V with the Zbb bitmanip extension (-march=..._zbb),
+ * use the single-cycle `cpop` instruction for population-count instead of
+ * the compiler built-in which may expand to a multi-instruction sequence or
+ * a libgcc call depending on the toolchain version and -march flags.
+ *
+ * Guard: defined(__riscv) && defined(__riscv_zbb)
+ *   __riscv      - set by GCC/Clang for any RISC-V target
+ *   __riscv_zbb  - set only when -march includes the Zbb extension
+ *                  (e.g. -march=rv64gc_zbb or rv64gcv_zbb_zbs)
+ *
+ * The macro REDIS_POPCOUNT(x) is used in redisPopcount() in place of
+ * direct __builtin_popcountll() calls so that both the RISC-V and the
+ * generic path remain readable.
+ * ----------------------------------------------------------------------- */
+#if defined(__riscv) && defined(__riscv_zbb)
+static inline long long riscv_cpop64(unsigned long long x) {
+    long long r;
+    /* cpop rd, rs1 - count set bits (population count) in rs1.
+     * Defined in the RISC-V Zbb extension, RISC-V ISA Spec Sec 27.2. */
+    asm volatile("cpop %0, %1" : "=r"(r) : "r"(x));
+    return r;
+}
+#define REDIS_POPCOUNT(x) riscv_cpop64((unsigned long long)(x))
+#else
+/* Fall back to the compiler built-in on all other ISAs.
+ * GCC will emit the native POPCNT / VCNT / etc. when the target supports it,
+ * or a software implementation otherwise. */
+#define REDIS_POPCOUNT(x) __builtin_popcountll((unsigned long long)(x))
+#endif
+
 #include "server.h"
 
 /* -----------------------------------------------------------------------------
@@ -27,6 +59,9 @@ long long redisPopcount(void *s, long count) {
 #else
     int use_popcnt = 0; /* Assume CPU does not support POPCNT if
                          * __builtin_cpu_supports() is not available. */
+#endif
+#if defined(__riscv) && defined(__riscv_zbb)
+    use_popcnt = 1; /* cpop is always available when __riscv_zbb is defined */
 #endif
     static const unsigned char bitsinbyte[256] = {0,1,1,2,1,2,2,3,1,2,2,3,2,3,3,4,1,2,2,3,2,3,3,4,2,3,3,4,3,4,4,5,1,2,2,3,2,3,3,4,2,3,3,4,3,4,4,5,2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6,1,2,2,3,2,3,3,4,2,3,3,4,3,4,4,5,2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6,2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6,3,4,4,5,4,5,5,6,4,5,5,6,5,6,6,7,1,2,2,3,2,3,3,4,2,3,3,4,3,4,4,5,2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6,2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6,3,4,4,5,4,5,5,6,4,5,5,6,5,6,6,7,2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6,3,4,4,5,4,5,5,6,4,5,5,6,5,6,6,7,3,4,4,5,4,5,5,6,4,5,5,6,5,6,6,7,4,5,5,6,5,6,6,7,5,6,6,7,6,7,7,8};
     
@@ -49,10 +84,10 @@ long long redisPopcount(void *s, long count) {
          * allowing the CPU to extract more instruction-level parallelism.
          * Reference: https://danluu.com/assembly-intrinsics/ */
         while (count >= 32) {
-            cnt[0] += __builtin_popcountll(*(uint64_t*)(p));
-            cnt[1] += __builtin_popcountll(*(uint64_t*)(p + 8));
-            cnt[2] += __builtin_popcountll(*(uint64_t*)(p + 16));
-            cnt[3] += __builtin_popcountll(*(uint64_t*)(p + 24));
+            cnt[0] += REDIS_POPCOUNT(*(uint64_t*)(p));
+            cnt[1] += REDIS_POPCOUNT(*(uint64_t*)(p + 8));
+            cnt[2] += REDIS_POPCOUNT(*(uint64_t*)(p + 16));
+            cnt[3] += REDIS_POPCOUNT(*(uint64_t*)(p + 24));
             count -= 32;
             p += 32;
         }
