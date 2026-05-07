@@ -40,6 +40,54 @@ static inline long long riscv_cpop64(unsigned long long x) {
 #define REDIS_POPCOUNT(x) __builtin_popcountll((unsigned long long)(x))
 #endif
 
+/* RISC-V Zbs single-bit helpers
+ * -----------------------------------------------------------------------
+ * The Zbs extension adds four single-bit instructions (ISA Spec Sec 27.6):
+ *
+ *   bset  rd, rs1, rs2  - rd = rs1 | (1 << (rs2 & (XLEN-1)))   set bit
+ *   bclr  rd, rs1, rs2  - rd = rs1 & ~(1 << (rs2 & (XLEN-1)))  clear bit
+ *   binv  rd, rs1, rs2  - rd = rs1 ^ (1 << (rs2 & (XLEN-1)))   invert bit
+ *   bext  rd, rs1, rs2  - rd = (rs1 >> (rs2 & (XLEN-1))) & 1   extract bit
+ *
+ * Redis SETBIT / GETBIT operate on individual bits inside a byte array.
+ * The current C code uses classic shift-mask-OR / shift-mask-AND sequences;
+ * on Zbs targets each of these can be a single instruction.
+ *
+ * Guard: defined(__riscv) && defined(__riscv_zbs)
+ *   __riscv_zbs is set by GCC >= 12 / Clang >= 14 when -march includes _zbs.
+ * ----------------------------------------------------------------------- */
+#if defined(__riscv) && defined(__riscv_zbs)
+/* Set bit <pos> in byte value <v>.  Returns the modified byte. */
+static inline unsigned int riscv_bset8(unsigned int v, unsigned int pos) {
+    unsigned int r;
+    asm volatile("bset %0, %1, %2" : "=r"(r) : "r"(v), "r"(pos));
+    return r & 0xFFu;
+}
+
+/* Clear bit <pos> in byte value <v>.  Returns the modified byte. */
+static inline unsigned int riscv_bclr8(unsigned int v, unsigned int pos) {
+    unsigned int r;
+    asm volatile("bclr %0, %1, %2" : "=r"(r) : "r"(v), "r"(pos));
+    return r & 0xFFu;
+}
+
+/* Extract (test) bit <pos> from byte value <v>.  Returns 0 or 1. */
+static inline unsigned int riscv_bext8(unsigned int v, unsigned int pos) {
+    unsigned int r;
+    asm volatile("bext %0, %1, %2" : "=r"(r) : "r"(v), "r"(pos));
+    return r;
+}
+
+#define REDIS_BIT_SET(byteval, bit)        riscv_bset8((byteval), (bit))
+#define REDIS_BIT_CLR(byteval, bit)        riscv_bclr8((byteval), (bit))
+#define REDIS_BIT_EXT(byteval, bit)        riscv_bext8((byteval), (bit))
+#else
+/* Generic fallback - identical semantics, no asm dependency. */
+#define REDIS_BIT_SET(byteval, bit)        ((byteval) | (1u << (bit)))
+#define REDIS_BIT_CLR(byteval, bit)        ((byteval) & ~(1u << (bit)))
+#define REDIS_BIT_EXT(byteval, bit)        (((byteval) >> (bit)) & 1u)
+#endif
+
 #include "server.h"
 
 /* -----------------------------------------------------------------------------
@@ -610,15 +658,16 @@ void setbitCommand(client *c) {
     byte = bitoffset >> 3;
     byteval = ((uint8_t*)o->ptr)[byte];
     bit = 7 - (bitoffset & 0x7);
-    bitval = byteval & (1 << bit);
+    bitval = REDIS_BIT_EXT(byteval, bit);
 
     /* Either it is newly created, changed length, or the bit changes before and after.
-     * Note that the bitval here is actually a decimal number.
-     * So we need to use `!!` to convert it to 0 or 1 for comparison. */
-    if (strGrowSize || (!!bitval != on)) {
+     * REDIS_BIT_EXT returns a 0/1 value already so direct comparison is fine. */
+    if (strGrowSize || ((unsigned int)bitval != (unsigned int)on)) {
         /* Update byte with new bit value. */
-        byteval &= ~(1 << bit);
-        byteval |= ((on & 0x1) << bit);
+        if (on & 0x1)
+            byteval = REDIS_BIT_SET(byteval, bit);
+        else
+            byteval = REDIS_BIT_CLR(byteval, bit);
         ((uint8_t*)o->ptr)[byte] = byteval;
         signalModifiedKey(c,c->db,c->argv[1]);
         notifyKeyspaceEvent(NOTIFY_STRING,"setbit",c->argv[1],c->db->id);
@@ -654,10 +703,10 @@ void getbitCommand(client *c) {
     bit = 7 - (bitoffset & 0x7);
     if (sdsEncodedObject(o)) {
         if (byte < sdslen(o->ptr))
-            bitval = ((uint8_t*)o->ptr)[byte] & (1 << bit);
+            bitval = REDIS_BIT_EXT(((uint8_t*)o->ptr)[byte], bit);
     } else {
         if (byte < (size_t)ll2string(llbuf,sizeof(llbuf),(long)o->ptr))
-            bitval = llbuf[byte] & (1 << bit);
+            bitval = REDIS_BIT_EXT((unsigned char)llbuf[byte], bit);
     }
 
     addReply(c, bitval ? shared.cone : shared.czero);
